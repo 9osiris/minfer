@@ -1,22 +1,26 @@
-// minfer cli: init, generate, bench, verify, info
+// minfer cli: init, train, generate, bench, verify, info
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <iostream>
+#include <iterator>
 #include <string>
 #include <utility>
 #include <vector>
 #include "model.h"
+#include "train.h"
 
 using namespace minfer;
 
-static const char* VERSION = "1.0.0";
+static const char* VERSION = "1.1.0";
 
 static void usage() {
     std::printf("minfer %s - tiny transformer inference engine\n", VERSION);
     std::printf("usage:\n");
     std::printf("  minfer init [--out FILE] [--seed N] [--d N] [--layers N] [--heads N] [--mlp N] [--ctx N]\n");
+    std::printf("  minfer train --data FILE [--out FILE] [--init FILE] [--steps N] [--seq N] [--batch N] [--lr F] [--log N] [--seed N] [--d N] [--layers N] [--heads N] [--mlp N] [--ctx N]\n");
     std::printf("  minfer generate --prompt TEXT [--model FILE] [--tokens N] [--temp F] [--top-k N] [--top-p F] [--seed N]\n");
     std::printf("  minfer bench [--model FILE] [--prompt TEXT] [--tokens N]\n");
     std::printf("  minfer verify [--model FILE]\n");
@@ -94,6 +98,69 @@ static int cmd_init(const Flags& f) {
     }
     std::printf("wrote %s (%ld params, d=%d layers=%d heads=%d mlp=%d ctx=%d)\n",
         out.c_str(), w.param_count(), c.d, c.layers, c.heads, c.mlp, c.max_ctx);
+    return 0;
+}
+
+static int cmd_train(const Flags& f) {
+    std::string data_path = f.get("--data", "");
+    if (data_path.empty()) {
+        std::fprintf(stderr, "minfer: --data is required\n");
+        return 2;
+    }
+    std::ifstream in(data_path, std::ios::binary);
+    if (!in) {
+        std::fprintf(stderr, "minfer: cannot read %s\n", data_path.c_str());
+        return 1;
+    }
+    std::string raw((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    std::vector<int> data;
+    for (unsigned char ch : raw) data.push_back((int)ch);
+    TrainConfig tc;
+    tc.seq_len = f.get_int("--seq", 64);
+    tc.batch = f.get_int("--batch", 8);
+    tc.steps = f.get_int("--steps", 100);
+    tc.lr = f.get_float("--lr", 0.005f);
+    tc.log_every = f.get_int("--log", 10);
+    tc.seed = (uint64_t)std::atoll(f.get("--seed", "42").c_str());
+    std::string out = f.get("--out", "trained.bin");
+    Weights w;
+    std::string init_path = f.get("--init", "");
+    if (!init_path.empty()) {
+        if (!load_model(init_path, w)) return 1;
+    } else {
+        Config c;
+        c.d = f.get_int("--d", 128);
+        c.layers = f.get_int("--layers", 2);
+        c.heads = f.get_int("--heads", 4);
+        c.mlp = f.get_int("--mlp", 512);
+        c.max_ctx = f.get_int("--ctx", 256);
+        if (!c.valid()) {
+            std::fprintf(stderr, "minfer: bad config, d must split evenly across heads and head dim must be even\n");
+            return 2;
+        }
+        w.random_init(c, tc.seed);
+    }
+    if (tc.seq_len < 2 || tc.seq_len > w.cfg.max_ctx || tc.batch < 1 || tc.steps < 1 || tc.lr <= 0) {
+        std::fprintf(stderr, "minfer: bad train args, need 2 <= --seq <= ctx, --batch >= 1, --steps >= 1, --lr > 0\n");
+        return 2;
+    }
+    if ((int)data.size() < tc.seq_len) {
+        std::fprintf(stderr, "minfer: data file is %d bytes, shorter than --seq %d\n",
+            (int)data.size(), tc.seq_len);
+        return 2;
+    }
+    std::printf("training on %d bytes, seq %d batch %d steps %d lr %g\n",
+        (int)data.size(), tc.seq_len, tc.batch, tc.steps, (double)tc.lr);
+    auto start = std::chrono::steady_clock::now();
+    TrainResult r = train_model(w, data, tc);
+    auto end = std::chrono::steady_clock::now();
+    double ms = std::chrono::duration<double, std::milli>(end - start).count();
+    if (!w.save(out)) {
+        std::fprintf(stderr, "minfer: cannot write %s\n", out.c_str());
+        return 1;
+    }
+    std::printf("loss %.4f -> %.4f over %d steps (%.1f ms), wrote %s\n",
+        (double)r.first_loss, (double)r.last_loss, tc.steps, ms, out.c_str());
     return 0;
 }
 
@@ -209,6 +276,7 @@ int main(int argc, char** argv) {
     Flags f;
     for (int i = 2; i < argc; i++) f.rest.push_back(argv[i]);
     if (cmd == "init") return cmd_init(f);
+    if (cmd == "train") return cmd_train(f);
     if (cmd == "generate") return cmd_generate(f);
     if (cmd == "bench") return cmd_bench(f);
     if (cmd == "verify") return cmd_verify(f);
