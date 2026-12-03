@@ -4,6 +4,7 @@
 #include <vector>
 #include "model.h"
 #include "minfer.h"
+#include "train.h"
 
 using namespace minfer;
 
@@ -231,6 +232,115 @@ static void test_generate() {
     CHECK(sample_token(lg, 5, 0.0f, 0, 0.0f, rng) == 1);
 }
 
+static void test_gradcheck() {
+    // central differences on a tiny model, every grad must match
+    Config c;
+    c.vocab = 16; c.d = 8; c.layers = 1; c.heads = 2; c.mlp = 16; c.max_ctx = 16;
+    Weights w;
+    w.random_init(c, 3);
+    std::vector<int> seq = {1, 5, 9, 3};
+    Grads g;
+    g.init_like(w);
+    g.zero();
+    float loss = compute_grads(w, seq, g);
+    CHECK(loss > 0 && loss < 10);
+    // every grad is finite
+    for (float x : g.tok_emb.w) CHECK(std::isfinite(x));
+    for (float x : g.final_norm) CHECK(std::isfinite(x));
+    for (float x : g.layers[0].wq.w) CHECK(std::isfinite(x));
+    for (float x : g.layers[0].w1.w) CHECK(std::isfinite(x));
+    // perturb a fixed spread of params and compare analytic vs numeric
+    struct Slot { float* p; float* gp; int n; };
+    std::vector<Slot> slots = {
+        {w.tok_emb.w.data(), g.tok_emb.w.data(), (int)w.tok_emb.w.size()},
+        {w.final_norm.data(), g.final_norm.data(), (int)w.final_norm.size()},
+        {w.layers[0].wq.w.data(), g.layers[0].wq.w.data(), (int)w.layers[0].wq.w.size()},
+        {w.layers[0].wk.w.data(), g.layers[0].wk.w.data(), (int)w.layers[0].wk.w.size()},
+        {w.layers[0].wv.w.data(), g.layers[0].wv.w.data(), (int)w.layers[0].wv.w.size()},
+        {w.layers[0].wo.w.data(), g.layers[0].wo.w.data(), (int)w.layers[0].wo.w.size()},
+        {w.layers[0].w1.w.data(), g.layers[0].w1.w.data(), (int)w.layers[0].w1.w.size()},
+        {w.layers[0].w3.w.data(), g.layers[0].w3.w.data(), (int)w.layers[0].w3.w.size()},
+        {w.layers[0].w2.w.data(), g.layers[0].w2.w.data(), (int)w.layers[0].w2.w.size()},
+        {w.layers[0].attn_norm.data(), g.layers[0].attn_norm.data(), (int)w.layers[0].attn_norm.size()},
+        {w.layers[0].mlp_norm.data(), g.layers[0].mlp_norm.data(), (int)w.layers[0].mlp_norm.size()},
+    };
+    const float h = 1e-3f;
+    // perturb 4 fixed indices per array and compare analytic vs numeric
+    int checked = 0;
+    for (const Slot& s : slots) {
+        std::vector<int> idxs = {0, s.n / 3, (2 * s.n) / 3, s.n - 1};
+        for (int idx : idxs) {
+            // slots point into w, so find the same array in each copy by slot order
+            Weights wp = w, wm = w;
+            size_t si = (size_t)(&s - &slots[0]);
+            auto get_ptr = [&](Weights& ww) -> float* {
+                switch (si) {
+                    case 0: return ww.tok_emb.w.data();
+                    case 1: return ww.final_norm.data();
+                    case 2: return ww.layers[0].wq.w.data();
+                    case 3: return ww.layers[0].wk.w.data();
+                    case 4: return ww.layers[0].wv.w.data();
+                    case 5: return ww.layers[0].wo.w.data();
+                    case 6: return ww.layers[0].w1.w.data();
+                    case 7: return ww.layers[0].w3.w.data();
+                    case 8: return ww.layers[0].w2.w.data();
+                    case 9: return ww.layers[0].attn_norm.data();
+                    default: return ww.layers[0].mlp_norm.data();
+                }
+            };
+            get_ptr(wp)[idx] += h;
+            get_ptr(wm)[idx] -= h;
+            float num = (sequence_loss(wp, seq) - sequence_loss(wm, seq)) / (2 * h);
+            float ana = s.gp[idx];
+            CHECK(std::fabs(num - ana) <= 2e-3f + 0.05f * std::fabs(ana));
+            checked++;
+        }
+    }
+    CHECK(checked == 44);
+}
+
+static void test_training() {
+    // a repetitive corpus, loss must fall and weights must move
+    Config c;
+    c.vocab = 256; c.d = 16; c.layers = 1; c.heads = 2; c.mlp = 32; c.max_ctx = 64;
+    Weights w;
+    w.random_init(c, 11);
+    std::string piece = "the quick brown fox jumps over the lazy dog. ";
+    std::string text;
+    for (int i = 0; i < 10; i++) text += piece;
+    std::vector<int> data;
+    for (unsigned char ch : text) data.push_back((int)ch);
+    std::vector<float> before = w.tok_emb.w;
+    TrainConfig tc;
+    tc.seq_len = 16; tc.batch = 4; tc.steps = 40; tc.lr = 0.02f; tc.log_every = 0;
+    tc.seed = 5;
+    TrainResult r = train_model(w, data, tc);
+    CHECK(r.first_loss > 4.0f); // near random, ln(256) is 5.5
+    CHECK(r.last_loss < r.first_loss * 0.8f);
+    CHECK(r.last_loss < 4.0f);
+    float moved = 0;
+    for (size_t i = 0; i < before.size(); i++) moved += std::fabs(w.tok_emb.w[i] - before[i]);
+    CHECK(moved > 0.01f);
+    // trained weights save and reload with the same loss
+    const char* path = "test_trained.bin";
+    CHECK(w.save(path));
+    Weights w2;
+    CHECK(w2.load(path));
+    std::vector<int> seq(data.begin(), data.begin() + 16);
+    CHECK(near(sequence_loss(w, seq), sequence_loss(w2, seq), 1e-6f));
+    std::remove(path);
+    // one adam step on a zero grad leaves weights alone
+    Weights w3;
+    w3.random_init(c, 11);
+    Grads gz;
+    gz.init_like(w3);
+    std::vector<float> m((size_t)w3.param_count(), 0.0f);
+    std::vector<float> v((size_t)w3.param_count(), 0.0f);
+    std::vector<float> w3_before = w3.tok_emb.w;
+    adam_step(w3, gz, m, v, 1, 0.01f);
+    CHECK(w3.tok_emb.w == w3_before);
+}
+
 int main() {
     test_math();
     test_config();
@@ -238,6 +348,8 @@ int main() {
     test_forward_and_cache();
     test_checkpoint();
     test_generate();
+    test_gradcheck();
+    test_training();
     std::printf("%d passed, %d failed\n", passed, failed);
     return failed ? 1 : 0;
 }
