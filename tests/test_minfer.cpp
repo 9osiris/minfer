@@ -341,6 +341,29 @@ static void test_training() {
     CHECK(w3.tok_emb.w == w3_before);
 }
 
+static void test_shipped_checkpoint() {
+    // the trained checkpoint in examples/ is the one from the readme
+    Weights w;
+    bool ok = w.load("examples/tiny.minf");
+    if (!ok) ok = w.load("../examples/tiny.minf");
+    CHECK(ok);
+    if (!ok) return;
+    CHECK(w.cfg.d == 64 && w.cfg.layers == 1 && w.cfg.heads == 2);
+    CHECK(w.cfg.mlp == 128);
+    CHECK(w.param_count() == 57536);
+    // greedy generate is deterministic and learned the corpus shape
+    Transformer t(std::move(w));
+    std::string prompt = "the little engine";
+    std::vector<int> ptoks;
+    for (unsigned char ch : prompt) ptoks.push_back((int)ch);
+    std::vector<int> g1 = t.generate(ptoks, 32, 0.0f, 0, 0.0f, 1);
+    std::vector<int> g2 = t.generate(ptoks, 32, 0.0f, 0, 0.0f, 999);
+    CHECK(!g1.empty() && g1 == g2);
+    std::string text;
+    for (int tok : g1) text += (char)tok;
+    CHECK(text.find("and") != std::string::npos);
+}
+
 int main() {
     test_math();
     test_config();
@@ -350,6 +373,7 @@ int main() {
     test_generate();
     test_gradcheck();
     test_training();
+    test_shipped_checkpoint();
     std::printf("%d passed, %d failed\n", passed, failed);
     return failed ? 1 : 0;
 }
