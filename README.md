@@ -13,11 +13,12 @@ make a random model (d=128, 2 layers, 4 heads, about 560k params):
   ./minfer init
 
 train it on a text file, full backprop and adam, loss is mean cross entropy per byte:
-  ./minfer train --data examples/tiny.txt --d 64 --layers 1 --heads 2 --mlp 128 --seq 32 --batch 4 --steps 200 --lr 0.01 --out tiny.minf
-  loss 5.5182 -> 1.8766 over 200 steps, about 4 seconds on this box. keep training from a checkpoint with --init tiny.minf.
+  ./minfer train --data examples/tiny.txt --d 64 --layers 1 --heads 2 --mlp 128 --seq 32 --batch 4 --steps 200 --lr 0.01 --out examples/tiny.minf
+  loss 5.5182 -> 1.8766 over 200 steps, about 4 seconds on this box. keep training from a checkpoint with --init examples/tiny.minf.
+  that exact checkpoint ships in the repo as examples/tiny.minf, so you can generate from it without training first.
 
 generate some text from the trained model (greedy, so it leans on the most learned words):
-  ./minfer generate --model tiny.minf --prompt "the little engine" --tokens 80 --temp 0
+  ./minfer generate --model examples/tiny.minf --prompt "the little engine" --tokens 80 --temp 0
   the little engine and and and and and and and and and and andrond avead. aveacht arne and and and
 
 generate some text from a random model, for comparison (it will be gibberish, the weights are random):
